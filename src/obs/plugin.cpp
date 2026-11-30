@@ -1,18 +1,17 @@
 #include <obs-module.h>
-#include <util/platform.h>
 #include "detector.hpp"
-#include "geometry.hpp"
 #include "overlay.hpp"
 #include "blur.hpp"
 #include "blur-effect.hpp"
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
-#include <unordered_map>
 
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void)
@@ -21,33 +20,32 @@ MODULE_EXPORT const char *obs_module_description(void)
 }
 
 namespace {
+struct Result {
+    bool ok;
+    std::vector<qr::Rect> masks;
+};
+
 struct Frame {
-    uint32_t width, height, detectionWidth, detectionHeight;
-    uint64_t timestamp, generation, id;
+    uint32_t width, height;
+    uint64_t timestamp, generation;
     int padding;
     qr::MaskMode mode;
     int blurStrength;
+    gs_texrender_t *texture;
     std::vector<uint8_t> pixels;
-};
-
-struct Result {
-    uint64_t timestamp, generation, id;
-    bool ok;
-    std::vector<qr::Rect> masks;
-    qr::MaskMode mode;
-    int blurStrength;
+    std::optional<Result> result; // Protected by Filter::mutex.
 };
 
 struct Filter {
+    static constexpr size_t WorkerCount = 3;
     obs_source_t *context;
     std::mutex mutex;
     std::condition_variable wake;
-    bool stopping = false, busy = false;
-    std::unique_ptr<Frame> pending;
-    // Only metadata crosses back to the graphics thread, never RGBA pixels.
-    std::deque<std::unique_ptr<Result>> completed;
+    bool stopping = false;
+    size_t inFlight = 0;
+    std::deque<std::shared_ptr<Frame>> pending;
     uint64_t generation = 1;
-    int padding = 16, delayMs = 100, maxFps = 30;
+    int padding = 16, delayMs = 100, maxFps = 60;
     qr::MaskMode mode = qr::MaskMode::Black;
     int blurStrength = 80;
     std::string overlayPath;
@@ -55,14 +53,14 @@ struct Filter {
     uint64_t overlayRevision = 0;
     bool overlayNeedsLoad = false;
     std::unique_ptr<qr::Overlay> pendingOverlay;
-    std::vector<uint8_t> reusablePixels;
-    std::thread worker;
-    // Graphics-thread-owned resources below.
-    // Retain the exact source texture until its matching detection completes.
-    // These objects are created, recycled and destroyed only on the graphics thread.
-    std::unordered_map<uint64_t, gs_texrender_t *> retained;
+    std::vector<std::vector<uint8_t>> reusablePixels;
+    std::array<std::thread, WorkerCount> workers;
+    // Graphics-thread-owned resources below. The submission order ties each
+    // result to its original texture even when workers finish out of order.
+    std::deque<std::shared_ptr<Frame>> submitted;
     std::vector<gs_texrender_t *> pool;
     gs_stagesurf_t *stage = nullptr;
+    std::shared_ptr<Frame> staged;
     gs_texture_t *overlayTexture = nullptr;
     uint32_t overlayWidth = 0, overlayHeight = 0;
     uint64_t graphicsOverlayRevision = 0;
@@ -71,30 +69,48 @@ struct Filter {
     gs_texrender_t *blurHorizontal = nullptr, *blurVertical = nullptr;
     bool blurFailed = false;
     uint32_t width = 0, height = 0;
-    uint64_t graphicsGeneration = 0, lastCapture = 0, outputTimestamp = 0;
-    uint64_t nextId = 1;
+    uint64_t graphicsGeneration = 0, nextCapture = 0, outputTimestamp = 0;
     bool rendered = false;
 
-    explicit Filter(obs_source_t *source) : context(source), worker([this] { work(); }) {}
+    explicit Filter(obs_source_t *source) : context(source)
+    {
+        try {
+            for (auto &worker : workers) worker = std::thread([this] { work(); });
+        } catch (...) {
+            stopWorkers();
+            throw;
+        }
+    }
+
+    void stopWorkers()
+    {
+        { std::lock_guard lock(mutex); stopping = true; }
+        wake.notify_all();
+        for (auto &worker : workers)
+            if (worker.joinable()) worker.join();
+    }
 
     void work()
     {
         bool loggedError = false;
         for (;;) {
-            std::unique_ptr<Frame> frame;
+            std::shared_ptr<Frame> frame;
             std::string imagePath;
             uint64_t imageRevision = 0;
             bool loadImage = false;
             {
                 std::unique_lock lock(mutex);
-                wake.wait(lock, [this] { return stopping || pending != nullptr || overlayNeedsLoad; });
+                wake.wait(lock, [this] { return stopping || !pending.empty() || overlayNeedsLoad; });
                 if (stopping) return;
                 if (overlayNeedsLoad) {
                     loadImage = true;
                     overlayNeedsLoad = false;
                     imagePath = overlayPath;
                     imageRevision = overlayRevision;
-                } else frame = std::move(pending);
+                } else {
+                    frame = std::move(pending.front());
+                    pending.pop_front();
+                }
             }
             if (loadImage) {
                 auto image = std::make_unique<qr::Overlay>(qr::loadOverlay(imagePath));
@@ -102,24 +118,22 @@ struct Filter {
                 if (imageRevision == overlayRevision) pendingOverlay = std::move(image);
                 continue;
             }
-            auto result = qr::detect(frame->pixels.data(), frame->detectionWidth, frame->detectionHeight);
-            auto completedResult = std::make_unique<Result>(Result{
-                frame->timestamp, frame->generation, frame->id, result.ok, {}, frame->mode, frame->blurStrength});
-            if (result.ok) {
-                auto mapped = qr::sourceBoxes(result.boxes, {frame->detectionWidth, frame->detectionHeight},
-                                               {frame->width, frame->height});
-                completedResult->masks = qr::maskRects(frame->width, frame->height, mapped, frame->padding);
+            auto detection = qr::detect(frame->pixels.data(), frame->width, frame->height);
+            Result result{detection.ok, {}};
+            if (detection.ok) {
+                result.masks = qr::maskRects(frame->width, frame->height, detection.boxes, frame->padding);
                 loggedError = false;
             } else {
-                if (!loggedError) blog(LOG_ERROR, "[obs-qrcode] Detection failed; output blocked: %s", result.error.c_str());
+                if (!loggedError) blog(LOG_ERROR, "[obs-qrcode] Detection failed; output blocked: %s", detection.error.c_str());
                 loggedError = true;
             }
             {
                 std::lock_guard lock(mutex);
-                // Hand the allocation back before allowing the next capture.
-                reusablePixels = std::move(frame->pixels);
-                if (completedResult->generation == generation) completed.push_back(std::move(completedResult));
-                busy = false;
+                if (frame->generation == generation) {
+                    frame->result = std::move(result);
+                    reusablePixels.push_back(std::move(frame->pixels));
+                }
+                --inFlight;
             }
         }
     }
@@ -132,36 +146,29 @@ struct Filter {
         return texture;
     }
 
-    gs_texrender_t *takeTexture(uint64_t id)
-    {
-        auto found = retained.find(id);
-        if (found == retained.end()) return nullptr;
-        auto *texture = found->second;
-        retained.erase(found);
-        return texture;
-    }
-
-    void discardTexture(uint64_t id)
-    {
-        if (auto *texture = takeTexture(id)) pool.push_back(texture);
-    }
-
     void clearGraphics()
     {
-        for (auto &[id, texture] : retained) gs_texrender_destroy(texture);
-        retained.clear();
+        staged.reset();
+        for (const auto &frame : submitted) gs_texrender_destroy(frame->texture);
+        submitted.clear();
         for (auto *texture : pool) gs_texrender_destroy(texture);
         pool.clear();
         gs_stagesurface_destroy(stage); stage = nullptr;
         gs_texrender_destroy(output); output = nullptr;
-        lastCapture = outputTimestamp = 0;
+        nextCapture = outputTimestamp = 0;
+    }
+
+    void invalidate()
+    {
+        ++generation;
+        inFlight -= pending.size();
+        pending.clear();
+        reusablePixels.clear();
     }
 
     ~Filter()
     {
-        { std::lock_guard lock(mutex); stopping = true; }
-        wake.notify_one();
-        worker.join();
+        stopWorkers();
         obs_enter_graphics();
         clearGraphics();
         gs_texture_destroy(overlayTexture);
@@ -177,7 +184,7 @@ void defaults(obs_data_t *settings)
 {
     obs_data_set_default_int(settings, "padding", 16);
     obs_data_set_default_int(settings, "delay_ms", 100);
-    obs_data_set_default_int(settings, "max_fps", 30);
+    obs_data_set_default_int(settings, "max_fps", 60);
     obs_data_set_default_int(settings, "detection_edge", 0);
     obs_data_set_default_string(settings, "overlay_image", "");
     obs_data_set_default_int(settings, "mask_mode", 0);
@@ -211,14 +218,18 @@ void update(void *data, obs_data_t *settings)
         f.overlayNeedsLoad = true;
         f.wake.notify_one();
     }
-    ++f.generation;
-    f.completed.clear();
+    f.invalidate();
 }
 void *create(obs_data_t *settings, obs_source_t *source)
 {
-    auto *f = new Filter(source);
-    update(f, settings);
-    return f;
+    try {
+        auto f = std::make_unique<Filter>(source);
+        update(f.get(), settings);
+        return f.release();
+    } catch (const std::exception &error) {
+        blog(LOG_ERROR, "[obs-qrcode] Could not start filter: %s", error.what());
+        return nullptr;
+    }
 }
 obs_properties_t *properties(void *data)
 {
@@ -292,7 +303,7 @@ bool blurPass(Filter &f, gs_texrender_t *target, gs_texture_t *source,
     return true;
 }
 
-bool blurMasks(Filter &f, gs_texrender_t *target, uint32_t width, uint32_t height, const Result &result)
+bool blurMasks(Filter &f, gs_texrender_t *target, uint32_t width, uint32_t height, const Frame &frame)
 {
     if (f.blurFailed) return false;
     if (!f.blurEffect) {
@@ -308,11 +319,11 @@ bool blurMasks(Filter &f, gs_texrender_t *target, uint32_t width, uint32_t heigh
     if (!f.blurHorizontal) f.blurHorizontal = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
     if (!f.blurVertical) f.blurVertical = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
     if (!f.blurHorizontal || !f.blurVertical) return false;
-    const float fraction = qr::blurFraction(result.blurStrength);
+    const float fraction = qr::blurFraction(frame.blurStrength);
     bool ok = true;
     gs_blend_state_push();
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-    for (const auto &box : result.masks) {
+    for (const auto &box : frame.result->masks) {
         auto *source = gs_texrender_get_texture(target);
         if (!source) { ok = false; break; }
         // Blur the original pixels into two separate scratch targets before
@@ -347,11 +358,11 @@ bool blurMasks(Filter &f, gs_texrender_t *target, uint32_t width, uint32_t heigh
 }
 
 bool redactTexture(gs_texrender_t *texture, uint32_t width, uint32_t height,
-                   const Result &result, Filter &f)
+                   const Frame &frame, Filter &f)
 {
-    const auto &masks = result.masks;
+    const auto &masks = frame.result->masks;
     if (masks.empty()) return true;
-    if (result.mode == qr::MaskMode::Blur) return blurMasks(f, texture, width, height, result);
+    if (frame.mode == qr::MaskMode::Blur) return blurMasks(f, texture, width, height, frame);
     // Rebind the existing target without clearing or reallocating it. Only the
     // mask areas are overwritten; no shader samples its own render target.
     gs_texrender_reset(texture);
@@ -363,7 +374,7 @@ bool redactTexture(gs_texrender_t *texture, uint32_t width, uint32_t height,
         gs_matrix_push();
         gs_matrix_translate3f(float(box.x), float(box.y), 0);
         drawBlack(uint32_t(box.width), uint32_t(box.height));
-        if (result.mode == qr::MaskMode::Image && f.overlayTexture && f.overlayWidth && f.overlayHeight) {
+        if (frame.mode == qr::MaskMode::Image && f.overlayTexture && f.overlayWidth && f.overlayHeight) {
             const float scale = std::min(float(box.width) / f.overlayWidth, float(box.height) / f.overlayHeight);
             const uint32_t imageWidth = std::max(1u, uint32_t(f.overlayWidth * scale));
             const uint32_t imageHeight = std::max(1u, uint32_t(f.overlayHeight * scale));
@@ -379,9 +390,9 @@ bool redactTexture(gs_texrender_t *texture, uint32_t width, uint32_t height,
     return true;
 }
 
-bool captureFrame(Filter &f, obs_source_t *target, obs_source_t *parent, Frame &frame, gs_texrender_t *capture)
+bool captureFrame(Filter &f, obs_source_t *target, obs_source_t *parent, gs_texrender_t *capture)
 {
-    if (!f.stage) f.stage = gs_stagesurface_create(frame.detectionWidth, frame.detectionHeight, GS_RGBA);
+    if (!f.stage) f.stage = gs_stagesurface_create(f.width, f.height, GS_RGBA);
     if (!capture || !f.stage) return false;
     gs_texrender_reset(capture);
     gs_blend_state_push();
@@ -402,14 +413,48 @@ bool captureFrame(Filter &f, obs_source_t *target, obs_source_t *parent, Frame &
     gs_blend_state_pop();
     if (!began) return false;
     gs_stage_texture(f.stage, gs_texrender_get_texture(capture));
+    return true;
+}
+
+void queueDetection(Filter &f, const std::shared_ptr<Frame> &frame)
+{
+    {
+        std::lock_guard lock(f.mutex);
+        if (frame->generation != f.generation || f.inFlight >= Filter::WorkerCount) {
+            frame->result = Result{false, {}};
+            return;
+        }
+        if (!f.reusablePixels.empty()) {
+            frame->pixels = std::move(f.reusablePixels.back());
+            f.reusablePixels.pop_back();
+        }
+    }
     uint8_t *pixels = nullptr;
     uint32_t stride = 0;
-    if (!gs_stagesurface_map(f.stage, &pixels, &stride)) return false;
-    for (uint32_t y = 0; y < frame.detectionHeight; ++y)
-        std::memcpy(frame.pixels.data() + size_t(y) * frame.detectionWidth * 4,
-                    pixels + size_t(y) * stride, size_t(frame.detectionWidth) * 4);
-    gs_stagesurface_unmap(f.stage);
-    return true;
+    const size_t row = size_t(frame->width) * 4;
+    frame->pixels.resize(row * frame->height);
+    const bool mapped = gs_stagesurface_map(f.stage, &pixels, &stride);
+    const bool copied = mapped && pixels && stride >= row;
+    if (mapped) {
+        if (copied) {
+            if (stride == row) std::memcpy(frame->pixels.data(), pixels, frame->pixels.size());
+            else for (uint32_t y = 0; y < frame->height; ++y)
+                std::memcpy(frame->pixels.data() + y * row, pixels + size_t(y) * stride, row);
+        }
+        gs_stagesurface_unmap(f.stage);
+    }
+    {
+        std::lock_guard lock(f.mutex);
+        if (frame->generation != f.generation) return;
+        if (!copied) {
+            f.reusablePixels.push_back(std::move(frame->pixels));
+            frame->result = Result{false, {}};
+            return;
+        }
+        f.pending.push_back(frame);
+        ++f.inFlight;
+    }
+    f.wake.notify_one();
 }
 
 void render(void *data, gs_effect_t *)
@@ -427,7 +472,7 @@ void render(void *data, gs_effect_t *)
     if (obs_source_get_color_space(target, 1, &preferred) != GS_CS_SRGB) {
         drawBlack(width, height); return;
     }
-    uint64_t now = os_gettime_ns();
+    const uint64_t now = obs_get_video_frame_time();
     uint64_t generation;
     int padding, delay, fps;
     qr::MaskMode mode;
@@ -436,7 +481,7 @@ void render(void *data, gs_effect_t *)
     std::unique_ptr<qr::Overlay> image;
     {
         std::lock_guard lock(f.mutex);
-        if (f.width != width || f.height != height) { ++f.generation; f.completed.clear(); }
+        if (f.width != width || f.height != height) f.invalidate();
         generation = f.generation;
         padding = f.padding; delay = f.delayMs; fps = f.maxFps;
         mode = f.mode; blurStrength = f.blurStrength;
@@ -464,52 +509,49 @@ void render(void *data, gs_effect_t *)
     }
     if (!f.rendered) {
         f.rendered = true;
-        std::unique_ptr<Result> ready;
-        std::vector<uint64_t> discarded;
-        bool canCapture;
-        std::vector<uint8_t> pixels;
+        if (f.staged) {
+            queueDetection(f, f.staged);
+            f.staged.reset();
+        }
+        std::shared_ptr<Frame> ready;
+        bool detectorAvailable;
         {
             std::lock_guard lock(f.mutex);
-            while (!f.completed.empty() && f.completed.front()->timestamp + uint64_t(delay) * 1000000 <= now) {
-                if (ready) discarded.push_back(ready->id);
-                ready = std::move(f.completed.front()); f.completed.pop_front();
+            if (!f.submitted.empty() && f.submitted.front()->result &&
+                f.submitted.front()->timestamp + uint64_t(delay) * 1000000 <= now) {
+                ready = std::move(f.submitted.front());
+                f.submitted.pop_front();
             }
-            // Backpressure bounds retained source textures to approximately 128 MiB.
-            const size_t capacity = std::max(size_t(2), size_t(128 * 1024 * 1024) / (size_t(width) * height * 4));
-            canCapture = !f.busy && f.completed.size() < capacity &&
-                now - f.lastCapture + 1000000ULL >= 1000000000ULL / fps;
-            if (canCapture) { f.busy = true; pixels = std::move(f.reusablePixels); }
+            detectorAvailable = f.inFlight < Filter::WorkerCount;
         }
-        for (uint64_t id : discarded) f.discardTexture(id);
-        if (ready && ready->generation == generation) {
+        if (ready) {
             if (f.output) f.pool.push_back(f.output);
-            f.output = f.takeTexture(ready->id);
+            f.output = ready->texture;
             f.outputTimestamp = ready->timestamp;
-            if (f.output && (!ready->ok || !redactTexture(f.output, width, height, *ready, f))) {
-                f.pool.push_back(f.output); f.output = nullptr;
+            if (!ready->result->ok || !redactTexture(f.output, width, height, *ready, f)) {
+                f.pool.push_back(f.output);
+                f.output = nullptr;
             }
         }
-        if (canCapture) {
-            const qr::Size size = {width, height};
-            auto frame = std::make_unique<Frame>(Frame{width, height, size.width, size.height,
-                now, generation, f.nextId++, padding, mode, blurStrength, std::move(pixels)});
-            frame->pixels.resize(size_t(size.width) * size.height * 4);
+        // Bound buffered source textures to approximately 128 MiB.
+        const size_t capacity = std::max(size_t(2), size_t(128 * 1024 * 1024) / (size_t(width) * height * 4));
+        if (detectorAvailable && f.submitted.size() < capacity && now + 1000000ULL >= f.nextCapture) {
+            const uint64_t interval = 1000000000ULL / fps;
+            // Keep the sampling phase for limits that don't divide the OBS FPS.
+            if (now >= f.nextCapture + interval) f.nextCapture = now;
+            f.nextCapture += interval;
             auto *texture = f.acquireTexture();
-            bool captured = captureFrame(f, target, parent, *frame, texture);
-            f.lastCapture = now;
-            {
-                std::lock_guard lock(f.mutex);
-                if (captured && generation == f.generation) {
-                    f.retained.emplace(frame->id, texture);
-                    f.pending = std::move(frame);
-                } else {
-                    captured = false;
-                    f.reusablePixels = std::move(frame->pixels);
-                    f.busy = false;
-                }
+            if (captureFrame(f, target, parent, texture)) {
+                auto frame = std::make_shared<Frame>(Frame{width, height, now, generation, padding, mode,
+                    blurStrength, texture, {}, std::nullopt});
+                f.submitted.push_back(frame);
+                // Metal's OBS stage call already waits for the blit. On the
+                // other backends the map can wait until the next video tick.
+                if (gs_get_device_type() == GS_DEVICE_METAL) queueDetection(f, frame);
+                else f.staged = std::move(frame);
+            } else if (texture) {
+                f.pool.push_back(texture);
             }
-            if (!captured && texture) f.pool.push_back(texture);
-            if (captured) f.wake.notify_one();
         }
     }
     // Never skip this filter: skipping would expose the raw source.

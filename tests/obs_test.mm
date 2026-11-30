@@ -4,6 +4,7 @@
 #include "fixtures.hpp"
 #include "overlay_fixture.hpp"
 #include "blur.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -19,7 +20,9 @@ qr::Rect boxes[2];
 std::atomic<int> frames{0}, visible{0}, masked[2], leaks{0}, bothMasked{0}, blank{0};
 std::atomic<int> pictures[2], bothPictures{0}, blackOnly{0};
 std::atomic<int> blurs[2], bothBlurs{0};
-bool expectBlur = false;
+bool expectBlur = false, testCadence = false;
+int distinctFrames = 0, outOfOrder = 0, previousMarker = -1;
+unsigned marker = 0;
 std::mutex snapshotMutex;
 std::vector<std::vector<uint8_t>> blurSnapshots;
 struct Source {
@@ -38,6 +41,19 @@ void drawSource(void *data, gs_effect_t *)
     auto *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
     gs_effect_set_texture(gs_effect_get_param_by_name(effect, "image"), s.textures[index]);
     while (gs_effect_loop(effect, "Draw")) gs_draw_sprite(s.textures[index], 0, W, H);
+    if (testCadence) {
+        auto *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+        vec4 color;
+        ++marker;
+        // Duplicate the low byte in red and blue for either raw channel order.
+        const float low = (marker & 255) / 255.0f;
+        vec4_set(&color, low, (marker >> 8) / 255.0f, low, 1);
+        gs_effect_set_vec4(gs_effect_get_param_by_name(solid, "color"), &color);
+        gs_matrix_push();
+        gs_matrix_translate3f(W / 2, H / 4, 0);
+        while (gs_effect_loop(solid, "Solid")) gs_draw_sprite(nullptr, 0, 16, 16);
+        gs_matrix_pop();
+    }
 }
 void receive(void *, video_data *frame)
 {
@@ -45,6 +61,13 @@ void receive(void *, video_data *frame)
     const auto *bg = frame->data[0] + size_t(H / 2) * frame->linesize[0] + W / 2 * 4;
     if (bg[2] < 20) return; // startup / fail-closed black
     ++visible;
+    if (testCadence) {
+        const auto *p = frame->data[0] + size_t(H / 4 + 8) * frame->linesize[0] + (W / 2 + 8) * 4;
+        const int value = p[0] | (p[1] << 8);
+        if (value < previousMarker) ++outOfOrder;
+        if (value != previousMarker) ++distinctFrames;
+        previousMarker = value;
+    }
     bool isMasked[2] = {};
     bool hasPicture[2] = {};
     bool hasBlur[2] = {};
@@ -107,6 +130,7 @@ int main(int argc, char **argv)
         bool expectFailure = argc == 6 && std::string(argv[5]) == "--failure";
         if (argc >= 5) { W = std::stoi(argv[3]); H = std::stoi(argv[4]); }
         if (W < 640 || H < 360 || W > 4096 || H > 4096) return 2;
+        testCadence = std::getenv("QR_TEST_60FPS") != nullptr;
         [NSApplication sharedApplication];
         inputs[0] = fixture::background(W, H);
         inputs[1] = inputs[0]; inputs[2] = inputs[0]; inputs[3] = inputs[0];
@@ -124,7 +148,7 @@ int main(int argc, char **argv)
         if (!backend) backend = "opengl";
         std::string graphics = framework + "/libobs-" + backend + ".dylib";
         video.graphics_module = graphics.c_str();
-        video.fps_num = 30; video.fps_den = 1;
+        video.fps_num = testCadence ? 60 : 30; video.fps_den = 1;
         video.base_width = video.output_width = W;
         video.base_height = video.output_height = H;
         video.output_format = VIDEO_FORMAT_RGBA;
@@ -157,6 +181,11 @@ int main(int argc, char **argv)
         auto *source = obs_source_create("qr_test_input", "Synthetic QR test", nullptr, nullptr);
         auto *settings = obs_data_create();
         obs_data_set_int(settings, "delay_ms", 100);
+        int maxFps = 60;
+        if (const char *fps = std::getenv("QR_TEST_MAX_FPS")) {
+            maxFps = std::clamp(std::stoi(fps), 5, 60);
+            obs_data_set_int(settings, "max_fps", maxFps);
+        }
         const char *edgeSetting = std::getenv("QR_TEST_DETECTION_EDGE");
         const int detectionEdge = edgeSetting ? std::stoi(edgeSetting) : 0;
         obs_data_set_int(settings, "detection_edge", detectionEdge);
@@ -226,7 +255,9 @@ int main(int argc, char **argv)
             << " both=" << bothMasked << " blank=" << blank
             << " pictures=" << pictures[0] << "," << pictures[1] << " bothPictures=" << bothPictures
             << " blurs=" << blurs[0] << "," << blurs[1] << " bothBlurs=" << bothBlurs
-            << " leaked=" << leaks << " render_ms=" << renderMs << "\n";
+            << " distinct=" << distinctFrames << " outOfOrder=" << outOfOrder << " leaked=" << leaks << " render_ms=" << renderMs << "\n";
+        // Allow startup, the settings update, and occasional scheduling jitter.
+        if (testCadence && (distinctFrames < 7 * maxFps || distinctFrames > 8 * maxFps + 2 || outOfOrder)) return 13;
         if (expectFailure) return frames >= 60 && visible == 0 ? 0 : 1;
         if (expectPicture && (pictures[0] < 5 || pictures[1] < 5 || bothPictures < 5 || blackOnly < 5)) return 9;
         if (expectBlur && (blurs[0] < 5 || blurs[1] < 5 || bothBlurs < 5 || blackOnly < 5)) return 12;

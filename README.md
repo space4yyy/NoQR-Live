@@ -32,7 +32,7 @@
 | --- | --- | --- |
 | 额外遮挡边距 | 16 像素 | 实际边距取此值与检测框边长 12% 中的较大者 |
 | 画面缓冲 | 100 ms | 按采集时间计算的最低等待时间（实际延迟还受检测耗时影响） |
-| 最高检测帧率 | 30 | 可设 5–60，用于限制检测开销，非实际帧率保证 |
+| 最高检测帧率 | 60 | 可设 5–60。已有滤镜保留手动保存的上限，若设为 30，可在滤镜属性中调到 60 |
 | 遮挡方式 | 黑块 | 可选黑块、高斯模糊 / Blur、自定义图片 |
 | 模糊强度 | 80 | 范围 60–100，越高越模糊（低于 60 会强制提高到 60） |
 | 自定义遮挡图片 | 留空 | 支持 PNG / JPG 等静态图（动图仅取首帧）；留空或加载失败回退黑块 |
@@ -69,10 +69,11 @@ bash scripts/package-macos.sh  # 打包 PKG / DMG / 源码 ZIP 与 SHA-256
 ```sh
 bash scripts/test.sh           # 离线检测、坐标映射与图片解码测试（macOS）
 bash scripts/test-obs.sh       # 独立 libobs 渲染集成测试（支持 QR_TEST_GRAPHICS=metal）
+QR_TEST_60FPS=1 bash scripts/test-obs.sh 1920 1080  # 检查 60 FPS 下的新画面数量和顺序
 bash scripts/verify-blur.sh    # 验证模糊渲染输出与扫码结果
 ```
 
-推送与 `config/versions.json` 一致的标签（如 `v0.6.0`）会触发 [GitHub Actions](.github/workflows/build.yml) 自动构建双平台产物并发布 Release。
+推送与 `config/versions.json` 一致的标签（如 `v0.6.1`）会触发 [GitHub Actions](.github/workflows/build.yml) 自动构建双平台产物并发布 Release。
 
 ## 目录结构
 
