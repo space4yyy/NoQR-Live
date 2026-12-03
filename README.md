@@ -23,7 +23,7 @@
 
 1. 右键采集卡来源 → **滤镜** → **效果滤镜** → `+` → **二维码自动遮挡 / QR Shield**。
 2. 确保采集卡与 OBS（**设置 → 高级 → 视频**）均使用 **SDR**（如 NV12、Rec.709）；HDR 来源会输出黑屏。
-3. 滤镜仅处理视频，建议在 **高级音频属性 → 同步偏移** 中按录制结果调整音频延迟（可从 `+100 ms` 开始）。
+3. 滤镜仅处理视频。若声音比画面早，在 **高级音频属性 → 同步偏移** 中按录制结果调整音频延迟。
 4. 直播前先本地录制，测试二维码出现、移动与消失时的遮挡效果。
 
 ## 参数说明
@@ -31,7 +31,7 @@
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | 额外遮挡边距 | 16 像素 | 实际边距取此值与检测框边长 12% 中的较大者 |
-| 画面缓冲 | 100 ms | 按采集时间计算的最低等待时间（实际延迟还受检测耗时影响） |
+| 画面缓冲 | 0 ms | 0 时检测和遮挡完成即可输出，队列积压时跳过较旧帧。设为正值可增加缓冲、平滑检测耗时波动。旧滤镜若保存了 100 ms，可手动改为 0 |
 | 最高检测帧率 | 60 | 可设 5–60。已有滤镜保留手动保存的上限，若设为 30，可在滤镜属性中调到 60 |
 | 遮挡方式 | 黑块 | 可选黑块、高斯模糊 / Blur、自定义图片 |
 | 模糊强度 | 80 | 范围 60–100，越高越模糊（低于 60 会强制提高到 60） |
@@ -69,11 +69,11 @@ bash scripts/package-macos.sh  # 打包 PKG / DMG / 源码 ZIP 与 SHA-256
 ```sh
 bash scripts/test.sh           # 离线检测、坐标映射与图片解码测试（macOS）
 bash scripts/test-obs.sh       # 独立 libobs 渲染集成测试（支持 QR_TEST_GRAPHICS=metal）
-QR_TEST_60FPS=1 bash scripts/test-obs.sh 1920 1080  # 检查 60 FPS 下的新画面数量和顺序
+QR_TEST_60FPS=1 bash scripts/test-obs.sh 1920 1080  # 检查 60 FPS 下的画面更新、顺序和延迟
 bash scripts/verify-blur.sh    # 验证模糊渲染输出与扫码结果
 ```
 
-推送与 `config/versions.json` 一致的标签（如 `v0.6.1`）会触发 [GitHub Actions](.github/workflows/build.yml) 自动构建双平台产物并发布 Release。
+推送与 `config/versions.json` 一致的标签（如 `v0.6.2`）会触发 [GitHub Actions](.github/workflows/build.yml) 自动构建双平台产物并发布 Release。
 
 ## 目录结构
 

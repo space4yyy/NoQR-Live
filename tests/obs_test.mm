@@ -5,6 +5,7 @@
 #include "overlay_fixture.hpp"
 #include "blur.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -23,6 +24,8 @@ std::atomic<int> blurs[2], bothBlurs{0};
 bool expectBlur = false, testCadence = false;
 int distinctFrames = 0, outOfOrder = 0, previousMarker = -1;
 unsigned marker = 0;
+std::array<std::atomic<uint64_t>, 1024> captureTimes{};
+std::vector<double> frameAges;
 std::mutex snapshotMutex;
 std::vector<std::vector<uint8_t>> blurSnapshots;
 struct Source {
@@ -45,6 +48,7 @@ void drawSource(void *data, gs_effect_t *)
         auto *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
         vec4 color;
         ++marker;
+        captureTimes.at(marker).store(obs_get_video_frame_time(), std::memory_order_release);
         // Duplicate the low byte in red and blue for either raw channel order.
         const float low = (marker & 255) / 255.0f;
         vec4_set(&color, low, (marker >> 8) / 255.0f, low, 1);
@@ -67,6 +71,11 @@ void receive(void *, video_data *frame)
         if (value < previousMarker) ++outOfOrder;
         if (value != previousMarker) ++distinctFrames;
         previousMarker = value;
+        if (value > 0 && size_t(value) < captureTimes.size()) {
+            const auto capturedAt = captureTimes[value].load(std::memory_order_acquire);
+            if (capturedAt && frame->timestamp >= capturedAt)
+                frameAges.push_back(double(frame->timestamp - capturedAt) / 1000000.0);
+        }
     }
     bool isMasked[2] = {};
     bool hasPicture[2] = {};
@@ -180,7 +189,11 @@ int main(int argc, char **argv)
         obs_register_source(&info);
         auto *source = obs_source_create("qr_test_input", "Synthetic QR test", nullptr, nullptr);
         auto *settings = obs_data_create();
-        obs_data_set_int(settings, "delay_ms", 100);
+        int expectedDelay = 0;
+        if (const char *delay = std::getenv("QR_TEST_DELAY_MS")) {
+            expectedDelay = std::clamp(std::stoi(delay), 0, 500);
+            obs_data_set_int(settings, "delay_ms", expectedDelay);
+        }
         int maxFps = 60;
         if (const char *fps = std::getenv("QR_TEST_MAX_FPS")) {
             maxFps = std::clamp(std::stoi(fps), 5, 60);
@@ -250,13 +263,19 @@ int main(int argc, char **argv)
         obs_source_release(filter);
         obs_source_release(source);
         obs_shutdown();
+        std::sort(frameAges.begin(), frameAges.end());
+        const double ageMedian = frameAges.empty() ? 0 : frameAges[frameAges.size() / 2];
+        const double ageP95 = frameAges.empty() ? 0 : frameAges[(frameAges.size() - 1) * 95 / 100];
         std::cout << "Backend=" << backend << " DetectionEdge=" << detectionEdge << " Resolution=" << W << "x" << H << " Frames=" << frames << " visible=" << visible
             << " masks=" << masked[0] << "," << masked[1]
             << " both=" << bothMasked << " blank=" << blank
             << " pictures=" << pictures[0] << "," << pictures[1] << " bothPictures=" << bothPictures
             << " blurs=" << blurs[0] << "," << blurs[1] << " bothBlurs=" << bothBlurs
-            << " distinct=" << distinctFrames << " outOfOrder=" << outOfOrder << " leaked=" << leaks << " render_ms=" << renderMs << "\n";
+            << " distinct=" << distinctFrames << " outOfOrder=" << outOfOrder << " leaked=" << leaks << " age_median_ms=" << ageMedian << " age_p95_ms=" << ageP95
+            << " render_ms=" << renderMs << "\n";
         // Allow startup, the settings update, and occasional scheduling jitter.
+        if (testCadence && (frameAges.size() < size_t(visible) * 9 / 10 ||
+            ageMedian < expectedDelay || (expectedDelay == 0 && (ageMedian > 60 || ageP95 > 80)))) return 14;
         if (testCadence && (distinctFrames < 7 * maxFps || distinctFrames > 8 * maxFps + 2 || outOfOrder)) return 13;
         if (expectFailure) return frames >= 60 && visible == 0 ? 0 : 1;
         if (expectPicture && (pictures[0] < 5 || pictures[1] < 5 || bothPictures < 5 || blackOnly < 5)) return 9;

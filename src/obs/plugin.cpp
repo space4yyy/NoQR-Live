@@ -45,7 +45,7 @@ struct Filter {
     size_t inFlight = 0;
     std::deque<std::shared_ptr<Frame>> pending;
     uint64_t generation = 1;
-    int padding = 16, delayMs = 100, maxFps = 60;
+    int padding = 16, delayMs = 0, maxFps = 60;
     qr::MaskMode mode = qr::MaskMode::Black;
     int blurStrength = 80;
     std::string overlayPath;
@@ -183,7 +183,7 @@ const char *name(void *) { return "二维码自动遮挡 / QR Shield"; }
 void defaults(obs_data_t *settings)
 {
     obs_data_set_default_int(settings, "padding", 16);
-    obs_data_set_default_int(settings, "delay_ms", 100);
+    obs_data_set_default_int(settings, "delay_ms", 0);
     obs_data_set_default_int(settings, "max_fps", 60);
     obs_data_set_default_int(settings, "detection_edge", 0);
     obs_data_set_default_string(settings, "overlay_image", "");
@@ -517,6 +517,21 @@ void render(void *data, gs_effect_t *)
         bool detectorAvailable;
         {
             std::lock_guard lock(f.mutex);
+            // Keep normal detection jitter from causing extra repeated frames.
+            // In low-latency mode, catch up once the queue is over three ticks old.
+            if (delay == 0 && !f.submitted.empty() &&
+                now - f.submitted.front()->timestamp > 3 * obs_get_frame_interval_ns()) {
+                // Workers only use CPU pixels, so superseded textures can be recycled.
+                const auto newest = std::find_if(f.submitted.rbegin(), f.submitted.rend(),
+                    [](const auto &frame) { return frame->result.has_value(); });
+                if (newest != f.submitted.rend()) {
+                    const auto selected = *newest;
+                    while (f.submitted.front() != selected) {
+                        f.pool.push_back(f.submitted.front()->texture);
+                        f.submitted.pop_front();
+                    }
+                }
+            }
             if (!f.submitted.empty() && f.submitted.front()->result &&
                 f.submitted.front()->timestamp + uint64_t(delay) * 1000000 <= now) {
                 ready = std::move(f.submitted.front());
